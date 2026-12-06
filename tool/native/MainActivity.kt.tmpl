@@ -1,0 +1,264 @@
+package __PACKAGE__
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+import java.util.UUID
+import java.util.concurrent.Executors
+
+/**
+ * Bluetooth CLASSIC (SPP / RFCOMM) bridge for the TerraMag ESP32 (BluetoothSerial).
+ * Installed by tool/patch_android.py. Channels: "terramag/bt" (methods), "terramag/bt/events" (events).
+ */
+@SuppressLint("MissingPermission")
+class MainActivity : FlutterActivity() {
+    private val sppUuid: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
+    private val ui = Handler(Looper.getMainLooper())
+    private val writer = Executors.newSingleThreadExecutor()
+    private var sink: EventChannel.EventSink? = null
+    private var adapter: BluetoothAdapter? = null
+    private var socket: BluetoothSocket? = null
+
+    @Volatile
+    private var generation = 0
+    private var pendingPerm: MethodChannel.Result? = null
+    private var receiverRegistered = false
+    private val permCode = 4711
+
+    private fun emit(map: Map<String, Any?>) {
+        ui.post { sink?.success(map) }
+    }
+
+    private fun safeName(d: BluetoothDevice): String =
+        try { d.name ?: "" } catch (e: SecurityException) { "" }
+
+    @Suppress("DEPRECATION")
+    private fun deviceFrom(i: Intent): BluetoothDevice? =
+        if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        else i.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+
+    private val discoveryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            if (i == null) return
+            when (i.action) {
+                BluetoothDevice.ACTION_FOUND -> {
+                    val d = deviceFrom(i)
+                    if (d != null) {
+                        emit(mapOf(
+                            "type" to "device",
+                            "name" to safeName(d),
+                            "address" to d.address,
+                            "bonded" to (d.bondState == BluetoothDevice.BOND_BONDED)
+                        ))
+                    }
+                }
+                BluetoothAdapter.ACTION_DISCOVERY_FINISHED ->
+                    emit(mapOf("type" to "discovery", "running" to false))
+            }
+        }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "terramag/bt/events")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(args: Any?, events: EventChannel.EventSink?) { sink = events }
+                override fun onCancel(args: Any?) { sink = null }
+            })
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "terramag/bt")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isSupported" -> result.success(adapter != null)
+                    "isEnabled" -> result.success(adapter?.isEnabled == true)
+                    "requestEnable" -> {
+                        try {
+                            startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "ensurePermissions" -> ensurePermissions(result)
+                    "bonded" -> result.success(bonded())
+                    "startDiscovery" -> startDiscovery(result)
+                    "stopDiscovery" -> { stopDiscovery(); result.success(true) }
+                    "connect" -> connect(call.argument<String>("address"), result)
+                    "disconnect" -> { closeLink(true); result.success(true) }
+                    "write" -> write(call.argument<String>("data") ?: "", result)
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    // ---- permissions -------------------------------------------------------
+    private fun ensurePermissions(result: MethodChannel.Result) {
+        val needed = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED)
+                needed.add(Manifest.permission.BLUETOOTH_CONNECT)
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED)
+                needed.add(Manifest.permission.BLUETOOTH_SCAN)
+        } else if (Build.VERSION.SDK_INT >= 23) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED)
+                needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (needed.isEmpty()) { result.success(true); return }
+        pendingPerm?.success(false)
+        pendingPerm = result
+        requestPermissions(needed.toTypedArray(), permCode)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        if (requestCode == permCode) {
+            val ok = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            pendingPerm?.success(ok)
+            pendingPerm = null
+        } else {
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        }
+    }
+
+    // ---- devices -----------------------------------------------------------
+    private fun bonded(): List<Map<String, Any?>> {
+        val a = adapter ?: return emptyList()
+        return try {
+            a.bondedDevices.map { mapOf("name" to (it.name ?: ""), "address" to it.address, "bonded" to true) }
+        } catch (e: SecurityException) {
+            emptyList()
+        }
+    }
+
+    private fun startDiscovery(result: MethodChannel.Result) {
+        val a = adapter
+        if (a == null) { result.success(false); return }
+        try {
+            if (!receiverRegistered) {
+                val f = IntentFilter().apply {
+                    addAction(BluetoothDevice.ACTION_FOUND)
+                    addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
+                }
+                if (Build.VERSION.SDK_INT >= 33) registerReceiver(discoveryReceiver, f, Context.RECEIVER_EXPORTED)
+                else registerReceiver(discoveryReceiver, f)
+                receiverRegistered = true
+            }
+            if (a.isDiscovering) a.cancelDiscovery()
+            val ok = a.startDiscovery()
+            emit(mapOf("type" to "discovery", "running" to ok))
+            result.success(ok)
+        } catch (e: SecurityException) {
+            result.error("perm", e.message, null)
+        }
+    }
+
+    private fun stopDiscovery() {
+        try { adapter?.cancelDiscovery() } catch (e: Exception) { }
+    }
+
+    // ---- link ----------------------------------------------------------------
+    private fun closeLink(notify: Boolean) {
+        generation++
+        try { socket?.close() } catch (e: Exception) { }
+        socket = null
+        if (notify) emit(mapOf("type" to "state", "state" to "disconnected"))
+    }
+
+    private fun connect(address: String?, result: MethodChannel.Result) {
+        val a = adapter
+        if (a == null || address == null) { result.error("bad", "Bluetooth unavailable", null); return }
+        closeLink(false)
+        val gen = generation
+        Thread {
+            var sock: BluetoothSocket? = null
+            try {
+                try { a.cancelDiscovery() } catch (e: Exception) { }
+                val dev = a.getRemoteDevice(address)
+                var cur: BluetoothSocket = dev.createRfcommSocketToServiceRecord(sppUuid)
+                sock = cur
+                try {
+                    cur.connect()
+                } catch (e: Exception) {
+                    // fallback used by many ESP32 setups: RFCOMM channel 1 through reflection
+                    try { cur.close() } catch (e2: Exception) { }
+                    val m = dev.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                    cur = m.invoke(dev, 1) as BluetoothSocket
+                    sock = cur
+                    cur.connect()
+                }
+                if (gen != generation) {
+                    try { cur.close() } catch (e: Exception) { }
+                    ui.post { result.error("cancelled", "cancelled", null) }
+                    return@Thread
+                }
+                socket = cur
+                emit(mapOf("type" to "state", "state" to "connected"))
+                ui.post { result.success(true) }
+                readLoop(cur, gen)
+            } catch (e: Exception) {
+                try { sock?.close() } catch (e2: Exception) { }
+                ui.post { result.error("connect", e.message ?: "connect failed", null) }
+            }
+        }.start()
+    }
+
+    private fun readLoop(s: BluetoothSocket, gen: Int) {
+        val buf = ByteArray(512)
+        try {
+            val ins = s.inputStream
+            while (gen == generation) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                if (n > 0) emit(mapOf("type" to "data", "text" to String(buf, 0, n, Charsets.UTF_8)))
+            }
+        } catch (e: Exception) { }
+        if (gen == generation) {
+            try { s.close() } catch (e: Exception) { }
+            socket = null
+            emit(mapOf("type" to "state", "state" to "disconnected"))
+        }
+    }
+
+    private fun write(data: String, result: MethodChannel.Result) {
+        val s = socket
+        if (s == null) { result.success(false); return }
+        writer.execute {
+            var ok = true
+            try {
+                val out = s.outputStream
+                out.write(data.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } catch (e: Exception) {
+                ok = false
+            }
+            ui.post { result.success(ok) }
+        }
+    }
+
+    override fun onDestroy() {
+        stopDiscovery()
+        if (receiverRegistered) {
+            try { unregisterReceiver(discoveryReceiver) } catch (e: Exception) { }
+            receiverRegistered = false
+        }
+        closeLink(false)
+        writer.shutdown()
+        super.onDestroy()
+    }
+}
