@@ -1,64 +1,41 @@
-name: Build APK
+name: Build TerraMag APK
 
 on:
   push:
-    branches: [main, master]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terramag
+
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          distribution: temurin
-          java-version: "17"
+          python-version: "3.x"
 
-      - uses: subosito/flutter-action@v2
+      - name: Install Python image dependency
+        run: pip install --upgrade pip pillow
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
         with:
-          channel: stable
-          cache: true
+          channel: "stable"
 
-      # the repository only contains lib/, pubspec.yaml and tool/: create the Android project
-      - name: Generate Android project
-        run: flutter create . --platforms=android --org com.terramag --project-name terramag
+      - name: Run prebuild scripts
+        run: |
+          chmod +x tool/ci_prebuild.sh
+          ./tool/ci_prebuild.sh
 
-      - name: Get packages
+      - name: Get Flutter dependencies
         run: flutter pub get
 
-      # Bluetooth Classic bridge, permissions and launcher icon
-      - name: Prebuild (permissions, Bluetooth bridge, icon)
-        run: bash tool/ci_prebuild.sh
-
-      # lists Dart errors in a few lines (fast); never stops the build by itself
-      - name: Analyze Dart code
-        continue-on-error: true
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | grep -E "error •|Analyzing|issues? found|No issues" | head -60
-
-      - name: Build release APK
-        shell: bash
-        run: flutter build apk --release 2>&1 | tee build.log
-
-      # runs only when the build failed: prints the lines that matter
-      - name: Show build error summary
-        if: failure()
-        shell: bash
-        run: |
-          echo "=============== DART / KOTLIN ERRORS ==============="
-          grep -nE "^lib/.*(Error|error)|Error:|error:|e: file" build.log | head -40 || true
-          echo "=============== GRADLE: WHAT WENT WRONG ============"
-          grep -n -A12 "What went wrong" build.log | head -60 || true
-
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: terramag-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
-
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-log
-          path: build.log
+      - name: Build Release APK
+        run: flutter build apk --release
